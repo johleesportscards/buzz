@@ -117,4 +117,22 @@ pub struct ManagedAgentRuntimeReceipt {
     pub pid: u32,
     pub desktop_instance_id: String,
     pub started_at: String,
+    /// Per-launch `BUZZ_MANAGED_AGENT_START_NONCE`, so a caller can be bound to
+    /// a non-reusable launch fact instead of to a creation timestamp.
+    ///
+    /// **`#[serde(default)]` is load-bearing, not tidiness.**
+    /// `read_all_agent_runtime_receipts` drops a receipt it cannot deserialize
+    /// with no error, no log and no counter (`storage.rs`, the `.ok()` inside
+    /// `filter_map`), and reconcile/reap use that reader to decide which agents
+    /// still have a live runtime. A *required* field here would make every
+    /// receipt written by the previous build silently undeserializable on the
+    /// first restart after upgrade — Desktop would conclude the running
+    /// harnesses have no receipt and orphan or double-spawn live agents, on
+    /// exactly the restart path this field exists to protect.
+    ///
+    /// `None` means "written before this field existed". A consumer must treat
+    /// that as *no nonce to compare* and fall back to the creation-time check;
+    /// it is never a match.
+    #[serde(default)]
+    pub start_nonce: Option<String>,
 }

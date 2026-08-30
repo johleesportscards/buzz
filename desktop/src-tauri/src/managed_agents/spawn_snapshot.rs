@@ -136,6 +136,17 @@ pub(crate) struct SpawnConfigSnapshot {
     /// user env `low`, or the reverse) produces no spurious drift entry, and an
     /// env-only edit still surfaces as exactly one `effort_level` entry.
     pub effort_level: Option<String>,
+    /// The credential scope the spawn actually applied, as the wire token
+    /// (`"inherit"` / `"none"`).
+    ///
+    /// Present so that tightening a harness definition to `credentialScope:
+    /// "none"` raises the restart badge. The scope only takes effect at spawn,
+    /// so without this an operator could tighten the definition, see no prompt,
+    /// and leave a running child holding the identity they had just withdrawn.
+    ///
+    /// Stored as the resolved token, not the raw declared string: `"None"` and
+    /// `" none "` spawn identically, so they must not badge.
+    pub credential_scope: String,
 }
 
 /// The startup effort a spawn would actually apply, mirroring `apply_effort_env`
@@ -219,6 +230,9 @@ impl SpawnConfigSnapshot {
             // raw descriptor env (before the strip), so a user-seeded env value
             // is preserved as the effective effort when no canonical is set.
             effort_level: effective_effort(record, &descriptor.env),
+            // The same resolved token `spawn_agent_child` writes into
+            // `BUZZ_ACP_CHILD_CREDENTIALS`, so the snapshot records what ran.
+            credential_scope: descriptor.credential_scope.wire_value().to_string(),
         }
     }
 
@@ -282,6 +296,7 @@ pub(crate) fn prospective_spawn_config_snapshot(
                     command,
                     args,
                     env: Default::default(),
+                    credential_scope: Default::default(),
                 }
             });
 
