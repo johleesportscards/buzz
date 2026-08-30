@@ -2436,6 +2436,16 @@ pub async fn run_prompt_task(
     // Event IDs represented by this prompt. Commit only after ACP reports a
     // successful turn; failed/cancelled prompts must be retryable without loss.
     let mut pending_delivered_event_ids = HashSet::new();
+    // Event IDs already present in this live ACP session's transcript *before*
+    // this turn. `pending_delivered_event_ids` is only the delta about to go on
+    // the wire: `conversation_context_delta` deliberately strips anything the
+    // child already received, so on turn 2 of a thread the root is absent from
+    // the delta even though the model plainly has it. R4's snapshot has to
+    // describe the whole context, so the two sets are unioned at the
+    // `build_turn_meta` call below (Codex review of `4fc60e2c`, finding 2).
+    // Kept separate from the pending set because only the pending set may be
+    // committed on success — a failed turn must stay retryable without loss.
+    let mut prior_delivered_event_ids: HashSet<String> = HashSet::new();
     let prompt_sections: Vec<String> = if let Some(text) = prompt_text {
         // Heartbeats create their session before this point, so a Goose method-not-found
         // probe has already selected the correct framing for this process.
@@ -2490,6 +2500,9 @@ pub async fn run_prompt_task(
             });
         let conversation_context =
             conversation_context_delta(conversation_context, &delivered_ids, &rendered_batch_ids);
+        // Taken before the delta is folded into the pending set: this is
+        // exactly the context the child already holds from earlier turns.
+        prior_delivered_event_ids = delivered_ids;
         pending_delivered_event_ids.extend(rendered_batch_ids);
         pending_delivered_event_ids.extend(conversation_context_event_ids(
             conversation_context.as_ref(),
@@ -2568,6 +2581,28 @@ pub async fn run_prompt_task(
             .collect(),
         None => prompt_sections.iter().map(String::as_str).collect(),
     };
+    // R4: the trusted routing metadata for this turn, computed from the batch
+    // the harness actually assembled and over the exact blocks about to go on
+    // the wire. Installed on the client rather than passed to the prompt call
+    // because `session/cancel` is issued from the control arm below and has to
+    // describe the same turn. `None` for heartbeats — they have no trigger.
+    agent.acp.set_turn_meta(batch.as_ref().and_then(|b| {
+        // Cumulative, not the delta: everything successfully delivered to this
+        // ACP session on earlier turns, union what this turn is about to
+        // deliver. See `prior_delivered_event_ids` above.
+        let hydrated_event_ids: HashSet<String> = prior_delivered_event_ids
+            .iter()
+            .chain(pending_delivered_event_ids.iter())
+            .cloned()
+            .collect();
+        build_turn_meta(
+            ctx.agent_keys.public_key().to_hex(),
+            b,
+            &hydrated_event_ids,
+            &prompt_blocks,
+        )
+    }));
+
     let prompt_bytes: usize = prompt_blocks.iter().map(|block| block.len()).sum();
     let has_standing_context = match &source {
         PromptSource::Channel(_) => !standing.sections().is_empty(),
@@ -3419,6 +3454,67 @@ pub(crate) fn render_canvas_section(event_id: &str, timestamp: &str, channel_uui
              Fetch current content with: buzz canvas get --channel {channel_uuid}"
         ),
     )
+}
+
+/// Build the trusted per-turn `_meta.buzz` for a channel batch (R4).
+///
+/// Ordering of `trigger_event_ids`: carried-over cancelled events first, then
+/// the events that arrived since. That is chronological — the cancelled batch
+/// triggered the turn this one supersedes — and it makes `cutoff_event_id` (the
+/// last id) the newest event the turn is answering rather than an older
+/// carry-over.
+///
+/// Thread markers come from the **last** event in the batch, matching
+/// `format_prompt`'s scope rule: that is the event the agent is responding to,
+/// so a mixed batch is not re-anchored by an earlier message.
+///
+/// `hydrated_event_ids` is the **cumulative** context in the live ACP session —
+/// prior successfully delivered ids union this turn's pending delivery — not
+/// the delivery delta. R4 requires the snapshot to contain the root and the
+/// reply parent, and both can have been delivered on an earlier turn and
+/// stripped from this turn's prompt.
+///
+/// The lone-`root`-marker case is detected here from the raw markers rather
+/// than from `parse_thread_tags`, whose `(None, None)` collapse is
+/// indistinguishable from a genuinely top-level event. The shared NIP-10 parser
+/// is not modified (OC1 `8c2f4aa9`).
+fn build_turn_meta(
+    agent_pubkey: String,
+    batch: &crate::queue::FlushBatch,
+    hydrated_event_ids: &HashSet<String>,
+    prompt_blocks: &[&str],
+) -> Option<crate::turn_meta::TurnMeta> {
+    let trigger_event_ids: Vec<String> = batch
+        .cancelled_events
+        .iter()
+        .chain(batch.events.iter())
+        .map(|event| event.event.id.to_hex())
+        .collect();
+
+    let last_event = batch
+        .events
+        .last()
+        .or_else(|| batch.cancelled_events.last())?;
+    let markers = buzz_core::nip10::parse_thread_markers(&last_event.event.tags);
+    let lone_root_marker = markers.root.is_some() && markers.reply.is_none();
+    let resolved = markers.resolve();
+
+    let hydrated: Vec<String> = hydrated_event_ids.iter().cloned().collect();
+    let channel_id = batch.channel_id.to_string();
+
+    crate::turn_meta::TurnMeta::build(&crate::turn_meta::TurnMetaInput {
+        agent_pubkey: &agent_pubkey,
+        channel_id: &channel_id,
+        trigger_event_ids: &trigger_event_ids,
+        parsed_root: resolved.as_ref().map(|(root, _)| root.as_str()),
+        parsed_parent: resolved.as_ref().map(|(_, parent)| parent.as_str()),
+        lone_root_marker,
+        hydrated_event_ids: &hydrated,
+        prompt_blocks,
+        // No control-relevant tags ride the ACP wire today; the digest still
+        // commits to the empty list, so adding one later changes it.
+        control_tags: &[],
+    })
 }
 
 fn conversation_context_event_ids(context: Option<&ConversationContext>) -> HashSet<String> {
@@ -6615,6 +6711,238 @@ done"#
         assert!(!next_wire.contains("merged new-event sentinel"));
         assert!(!next_wire.contains(&carry_over_id));
         assert!(!next_wire.contains(&new_event_id));
+    }
+
+    /// Codex finding 2 on `4fc60e2c`: R4's hydrated snapshot has to describe the
+    /// whole context present in the live ACP session, not this turn's delivery
+    /// delta.
+    ///
+    /// Turn 1 delivers thread root `R`. Turn 2 is a nested reply `N` whose
+    /// NIP-10 markers name root `R` and parent `P`. `R` was delivered on turn 1,
+    /// so `conversation_context_delta` deliberately strips it from turn 2's
+    /// prompt - the wire assertions below prove that actually happens. A
+    /// snapshot built from the delta alone therefore omits the root, fails R4's
+    /// membership rule, and under the fail-closed rule drops `_meta.buzz` for
+    /// the turn entirely. So this test discriminates twice over: with the
+    /// delta-only set, turn 2 carries no `_meta` at all, and even if it did the
+    /// digest would be the delta digest asserted against below.
+    #[tokio::test]
+    async fn nested_reply_on_a_second_turn_keeps_the_root_in_the_hydrated_snapshot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let channel_id = Uuid::new_v4();
+        let channel_str = channel_id.to_string();
+        let human = Keys::generate();
+        let h_tag = Tag::parse(["h", channel_str.as_str()]).expect("h tag");
+
+        let root_event = EventBuilder::new(Kind::Custom(9), "thread root sentinel")
+            .tags([h_tag.clone()])
+            .sign_with_keys(&human)
+            .unwrap();
+        let root_id = root_event.id.to_hex();
+        let parent_event = EventBuilder::new(Kind::Custom(9), "thread parent sentinel")
+            .tags([
+                h_tag.clone(),
+                Tag::parse(["e", root_id.as_str(), "", "root"]).expect("root tag"),
+            ])
+            .sign_with_keys(&human)
+            .unwrap();
+        let parent_id = parent_event.id.to_hex();
+        let nested_event = EventBuilder::new(Kind::Custom(9), "nested reply sentinel")
+            .tags([
+                h_tag,
+                Tag::parse(["e", root_id.as_str(), "", "root"]).expect("root tag"),
+                Tag::parse(["e", parent_id.as_str(), "", "reply"]).expect("reply tag"),
+            ])
+            .sign_with_keys(&human)
+            .unwrap();
+        let nested_id = nested_event.id.to_hex();
+
+        let batch_for = |event: nostr::Event| FlushBatch {
+            channel_id,
+            events: vec![crate::queue::BatchEvent {
+                event,
+                prompt_tag: "test".into(),
+                received_at: std::time::Instant::now(),
+            }],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+
+        // Thread context for turn 2: the root and the parent. Turn 1's trigger
+        // carries no thread marker and the channel is not a DM, so turn 1 takes
+        // no context at all and hydrates on its trigger alone.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind context server");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let response_body =
+            serde_json::to_string(&vec![root_event.clone(), parent_event.clone()]).unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0; 16 * 1024];
+                let _ = socket.read(&mut request).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(), response_body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let capture = std::env::temp_dir().join(format!(
+            "buzz-acp-nested-hydration-wire-{}.ndjson",
+            Uuid::new_v4()
+        ));
+        let quoted_capture = capture.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            r#"count=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{quoted_capture}'
+  printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$count,\"result\":{{\"stopReason\":\"end_turn\"}}}}"
+  count=$((count + 1))
+done"#
+        );
+        let acp = AcpClient::spawn("bash", &["-c".into(), script], &[], false)
+            .await
+            .expect("spawn wire-capture ACP");
+        let mut agent = OwnedAgent {
+            index: 0,
+            acp,
+            state: SessionState::default(),
+            model_capabilities: None,
+            desired_model: None,
+            model_overridden: false,
+            desired_model_request_id: None,
+            desired_model_pending_ack: false,
+            startup_effort: None,
+            agent_name: "nested-hydration-test-agent".into(),
+            goose_system_prompt_supported: None,
+            protocol_version: 1,
+        };
+        agent
+            .state
+            .sessions
+            .insert(channel_id, "live-session".into());
+        agent
+            .state
+            .deliveries
+            .insert(channel_id, ChannelDeliveryState::default());
+
+        let mut ctx = make_prompt_context_no_owner();
+        ctx.context_message_limit = 10;
+        ctx.rest_client.base_url = base_url.clone();
+        ctx.channel_info = ChannelInfoResolver::new(
+            HashMap::from([(
+                channel_id,
+                crate::relay::ChannelInfo {
+                    name: "test-channel".into(),
+                    channel_type: "channel".into(),
+                    description: None,
+                },
+            )]),
+            RestClient {
+                http: reqwest::Client::new(),
+                base_url,
+                keys: ctx.agent_keys.clone(),
+                auth_tag_json: None,
+            },
+        );
+        let ctx = Arc::new(ctx);
+        let (result_tx, mut result_rx) = mpsc::unbounded_channel();
+
+        for (turn_id, batch) in [
+            ("root-turn", batch_for(root_event.clone())),
+            ("nested-turn", batch_for(nested_event.clone())),
+        ] {
+            run_prompt_task(
+                agent,
+                Some(batch),
+                None,
+                Arc::clone(&ctx),
+                result_tx.clone(),
+                None,
+                turn_id.into(),
+            )
+            .await;
+            let result = result_rx.recv().await.expect("prompt result");
+            assert!(matches!(
+                result.outcome,
+                PromptOutcome::Ok(StopReason::EndTurn)
+            ));
+            agent = result.agent;
+        }
+        let delivery = &agent.state.deliveries[&channel_id];
+        assert!(delivery.delivered_event_ids.contains(&root_id));
+        assert!(delivery.delivered_event_ids.contains(&parent_id));
+        assert!(delivery.delivered_event_ids.contains(&nested_id));
+        agent.acp.shutdown().await;
+        server.abort();
+
+        let requests: Vec<serde_json::Value> = std::fs::read_to_string(&capture)
+            .expect("read captured prompts")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("captured prompt JSON"))
+            .collect();
+        std::fs::remove_file(&capture).expect("remove prompt capture");
+        assert_eq!(requests.len(), 2);
+        let wire = |index: usize| {
+            requests[index]["params"]["prompt"]
+                .as_array()
+                .expect("prompt blocks")
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // The premise of the finding, proven rather than assumed: turn 2's
+        // prompt really does omit the root, because turn 1 already delivered it.
+        let nested_wire = wire(1);
+        assert!(nested_wire.contains("nested reply sentinel"));
+        assert!(nested_wire.contains("thread parent sentinel"));
+        assert!(
+            !nested_wire.contains("thread root sentinel"),
+            "the root was delivered on turn 1 and is stripped from turn 2's prompt - \
+             which is exactly why the snapshot has to be cumulative"
+        );
+
+        let turn1 = requests[0]["params"]["_meta"]["buzz"].clone();
+        assert_eq!(
+            turn1["root_event_id"], root_id,
+            "a top-level trigger is its own root"
+        );
+        assert_eq!(turn1["snapshot"]["hydrated_event_count"], 1);
+
+        let turn2 = requests[1]["params"]["_meta"]["buzz"].clone();
+        assert!(
+            !turn2.is_null(),
+            "turn 2 must still carry _meta.buzz: with a delta-only snapshot the \
+             root is absent and the builder fails closed to no metadata at all"
+        );
+        assert_eq!(turn2["root_event_id"], root_id);
+        assert_eq!(turn2["reply_anchor"]["parent_event_id"], parent_id);
+        assert!(turn2["reply_anchor"]["fallback"].is_null());
+        assert_eq!(turn2["snapshot"]["cutoff_event_id"], nested_id);
+        assert_eq!(
+            turn2["snapshot"]["hydrated_event_count"], 3,
+            "root (delivered turn 1) + parent (turn 2 context) + the trigger"
+        );
+
+        let cumulative = crate::turn_meta::hydrated_event_ids_sha256(&[
+            root_id.clone(),
+            parent_id.clone(),
+            nested_id.clone(),
+        ]);
+        let delta_only =
+            crate::turn_meta::hydrated_event_ids_sha256(&[parent_id.clone(), nested_id.clone()]);
+        assert_ne!(cumulative, delta_only, "self-check on the two fixtures");
+        assert_eq!(turn2["snapshot"]["hydrated_event_ids_sha256"], cumulative);
+        assert_ne!(
+            turn2["snapshot"]["hydrated_event_ids_sha256"], delta_only,
+            "the digest must describe the cumulative session context, not this \
+             turn's delivery delta"
+        );
     }
 
     #[tokio::test]
