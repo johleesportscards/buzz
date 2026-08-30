@@ -106,6 +106,12 @@ pub enum AcpError {
     #[error("Protocol error: {0}")]
     Protocol(String),
 
+    /// The credential boundary refused to build a child environment. Distinct
+    /// from `Protocol` on purpose: this is "no child was ever started, for a
+    /// security reason", not "the child misbehaved on the wire".
+    #[error("Credential boundary refused the spawn: {0}")]
+    CredentialScope(#[from] crate::child_env::ScopeError),
+
     #[error("Agent reported error (code {code}): {message}")]
     AgentError { code: i64, message: String },
 }
@@ -123,15 +129,26 @@ fn agent_error_from_json(error: &serde_json::Value) -> AcpError {
     AcpError::AgentError { code, message }
 }
 
-fn build_initialize_params() -> serde_json::Value {
-    serde_json::json!({
+/// Build `initialize` params, asserting this harness's identity when it has one
+/// (R3).
+///
+/// The identity is carried in `_meta.buzz` rather than left for the child to
+/// read out of its environment: the harness holds the key, so the harness is the
+/// only party that can make the claim truthfully. A child pins an expected
+/// pubkey per identity and exits on mismatch.
+fn build_initialize_params(identity: Option<&crate::turn_meta::IdentityMeta>) -> serde_json::Value {
+    let mut params = serde_json::json!({
         "protocolVersion": 2,
         "clientCapabilities": build_client_capabilities(),
         "clientInfo": {
             "name": "buzz-acp",
             "version": env!("CARGO_PKG_VERSION")
         },
-    })
+    });
+    if let Some(identity) = identity {
+        params["_meta"]["buzz"] = identity.to_json();
+    }
+    params
 }
 
 /// ACP client that owns an agent subprocess and communicates over its stdio.
@@ -214,6 +231,19 @@ pub struct AcpClient {
     standard_usage: StandardUsageTracker,
     /// Known adapter identity for prompt-response usage mapping.
     standard_adapter: Option<StandardAdapterKind>,
+    /// Identity this harness asserts on `initialize` (R3).
+    ///
+    /// `None` for a harness with no key to assert (e.g. `buzz-acp models`),
+    /// in which case `initialize` carries no `_meta.buzz` at all — an adapter
+    /// that pins an expected pubkey must reject that, not accept an absent
+    /// claim as a match.
+    identity_meta: Option<crate::turn_meta::IdentityMeta>,
+    /// Routing metadata for the turn currently being dispatched (R4).
+    ///
+    /// Installed by the caller immediately before the prompt and left in place
+    /// until the next turn replaces it, because `session/cancel` is sent from a
+    /// different call site and must describe the **same** turn it cancels.
+    turn_meta: Option<crate::turn_meta::TurnMeta>,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -493,27 +523,58 @@ impl AcpClient {
         // entry falls through to the standard operator-wins treatment below.
         let codex_merge_active = codex_config_value.is_some();
 
-        // Per-runtime environment defaults (e.g. Hermes MCP-startup isolation).
-        // Applied first so both persona `extra_env` (below, via `Command::env`
-        // key replacement) and inherited parent env (via the parent-presence
-        // check) override them.
-        for &(key, value) in crate::config::default_agent_env(command) {
-            if std::env::var_os(key).is_none() {
-                cmd.env(key, value);
+        // Resolve the declared credential scope before touching `cmd`. A
+        // declared-but-unrecognised value is a refusal, not a fallback: `?`
+        // returns here, well before `cmd.spawn()` below, so no child process
+        // exists. Treating it as `Inherit` would hand the signing key to a
+        // child whose harness had explicitly asked for one without it.
+        match crate::child_env::CredentialScope::from_process_env()? {
+            crate::child_env::CredentialScope::None => {
+                // Clear the environment and rebuild it from the allowlist. The
+                // operator-wins precedence below is identical to the inheriting
+                // branch, but it is resolved *explicitly*: after `env_clear()`
+                // there is no inheritance left to deliver an operator value, so
+                // the old `if parent.is_none() { set }` idiom would silently
+                // drop every allowlisted name the operator has configured.
+                cmd.env_clear();
+                let built = crate::child_env::build_scoped_env(
+                    extra_env,
+                    crate::config::default_agent_env(command),
+                    false,
+                );
+                // Fail closed rather than leak: an allowlist edit that admits a
+                // credential name must stop the spawn, not reach the child.
+                crate::child_env::assert_no_credentials(&built)?;
+                for (key, value) in &built {
+                    cmd.env(key, value);
+                }
+                // CODEX_CONFIG is not allowlisted; a scope-none child is not a
+                // Codex runtime and must not receive a merged config.
             }
-        }
+            crate::child_env::CredentialScope::Inherit => {
+                // Per-runtime environment defaults (e.g. Hermes MCP-startup isolation).
+                // Applied first so both persona `extra_env` (below, via `Command::env`
+                // key replacement) and inherited parent env (via the parent-presence
+                // check) override them.
+                for &(key, value) in crate::config::default_agent_env(command) {
+                    if std::env::var_os(key).is_none() {
+                        cmd.env(key, value);
+                    }
+                }
 
-        for (key, value) in extra_env {
-            if key == "CODEX_CONFIG" && codex_merge_active {
-                // Handled by build_codex_config_env; skip here to avoid double-setting.
-                continue;
+                for (key, value) in extra_env {
+                    if key == "CODEX_CONFIG" && codex_merge_active {
+                        // Handled by build_codex_config_env; skip here to avoid double-setting.
+                        continue;
+                    }
+                    if std::env::var_os(key).is_none() {
+                        cmd.env(key, value);
+                    }
+                }
+                if let Some(merged) = codex_config_value {
+                    cmd.env("CODEX_CONFIG", merged);
+                }
             }
-            if std::env::var_os(key).is_none() {
-                cmd.env(key, value);
-            }
-        }
-        if let Some(merged) = codex_config_value {
-            cmd.env("CODEX_CONFIG", merged);
         }
 
         // Spawn the agent in its own process group so SIGKILL doesn't propagate
@@ -563,7 +624,27 @@ impl AcpClient {
             goose_usage: UsageTracker::default(),
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
+            identity_meta: None,
+            turn_meta: None,
         })
+    }
+
+    /// Install the identity this harness asserts on `initialize` (R3).
+    ///
+    /// Must be called before [`initialize`](Self::initialize); afterwards it
+    /// has no effect on the already-sent request.
+    pub fn set_identity_meta(&mut self, identity: Option<crate::turn_meta::IdentityMeta>) {
+        self.identity_meta = identity;
+    }
+
+    /// Install the routing metadata for the turn about to be dispatched (R4).
+    ///
+    /// Deliberately **not** a parameter of the prompt call: `session/cancel` is
+    /// issued from a different call site (the control-signal arm of the pool's
+    /// `select!`), and it has to describe the same turn. Holding the metadata on
+    /// the client is what keeps the two consistent.
+    pub fn set_turn_meta(&mut self, meta: Option<crate::turn_meta::TurnMeta>) {
+        self.turn_meta = meta;
     }
 
     /// Attach a local observer feed to this ACP client.
@@ -611,7 +692,7 @@ impl AcpClient {
     pub async fn initialize(&mut self) -> Result<serde_json::Value, AcpError> {
         // Requesting version 2 is an intentional temporary pin — we are squatting
         // on ACP v2 ahead of the upstream ACP RFD. Revisit when that RFD merges.
-        let params = build_initialize_params();
+        let params = build_initialize_params(self.identity_meta.as_ref());
         let result = self.send_request("initialize", params).await?;
         self.steering_supported = result
             .pointer("/_meta/steering/supported")
@@ -781,7 +862,7 @@ impl AcpClient {
         idle_timeout: std::time::Duration,
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
-        let params = build_prompt_params(session_id, prompt_blocks);
+        let params = build_prompt_params(session_id, prompt_blocks, self.turn_meta.as_ref());
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
 
@@ -847,9 +928,16 @@ impl AcpClient {
     ///
     /// Note: async because writing to stdin requires async I/O.
     pub async fn session_cancel(&mut self, session_id: &str) -> Result<(), AcpError> {
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "sessionId": session_id,
         });
+        // R4: name the turn being cancelled. `sessionId` alone is ambiguous once
+        // a session has served more than one turn, and a broker that restarted
+        // between prompt and cancel has no in-memory turn to consult — hence
+        // `input_sha256` rides along too (CL1 `faca7bb4`).
+        if let Some(meta) = self.turn_meta.as_ref() {
+            params["_meta"]["buzz"] = meta.to_cancel_json();
+        }
         self.send_notification("session/cancel", params).await
     }
 
@@ -2041,15 +2129,30 @@ impl AcpClient {
 }
 
 /// Build `session/prompt` params from one or more text content blocks.
-fn build_prompt_params(session_id: &str, prompt_blocks: &[&str]) -> serde_json::Value {
+/// Build `session/prompt` params, attaching this turn's routing metadata when
+/// the caller installed some (R4).
+///
+/// `_meta.buzz` is omitted entirely for a turn with no trigger event (a
+/// heartbeat). Omission is the honest encoding: the alternative would be a meta
+/// whose `root_event_id` was invented, and a child cannot tell an invented root
+/// from a real one.
+fn build_prompt_params(
+    session_id: &str,
+    prompt_blocks: &[&str],
+    turn_meta: Option<&crate::turn_meta::TurnMeta>,
+) -> serde_json::Value {
     let blocks: Vec<serde_json::Value> = prompt_blocks
         .iter()
         .map(|text| serde_json::json!({ "type": "text", "text": text }))
         .collect();
-    serde_json::json!({
+    let mut params = serde_json::json!({
         "sessionId": session_id,
         "prompt": blocks,
-    })
+    });
+    if let Some(meta) = turn_meta {
+        params["_meta"]["buzz"] = meta.to_prompt_json();
+    }
+    params
 }
 
 /// Build `_goose/unstable/session/steer` params from one or more text
@@ -2585,6 +2688,7 @@ mod tests {
                 "/goal ship it",
                 "[Buzz event: @mention]\nContent: @Eva /goal ship it",
             ],
+            None,
         );
         let prompt = params["prompt"].as_array().unwrap();
         assert_eq!(prompt.len(), 2);
@@ -2592,6 +2696,65 @@ mod tests {
         assert_eq!(prompt[0]["text"].as_str(), Some("/goal ship it"));
         assert!(prompt[0]["text"].as_str().unwrap().starts_with('/'));
         assert_eq!(prompt[1]["type"].as_str(), Some("text"));
+        // A turn with no routing metadata carries no `_meta` at all — an
+        // adapter must be able to tell "not supplied" from "supplied empty".
+        assert!(params.get("_meta").is_none());
+    }
+
+    #[test]
+    fn prompt_params_carry_buzz_meta_when_a_turn_is_installed() {
+        let triggers =
+            vec!["aa00000000000000000000000000000000000000000000000000000000000001".to_string()];
+        let meta = crate::turn_meta::TurnMeta::build(&crate::turn_meta::TurnMetaInput {
+            agent_pubkey: "6c13a511b07fd78c940a7fba94003de9cc3e3394bebf2ede74f912ac8861acbb",
+            channel_id: "a5c95a87-da79-4cf3-9faf-4375bbb8d5cb",
+            trigger_event_ids: &triggers,
+            parsed_root: None,
+            parsed_parent: None,
+            lone_root_marker: false,
+            hydrated_event_ids: &triggers,
+            prompt_blocks: &["hello"],
+            control_tags: &[],
+        })
+        .unwrap();
+        let params = build_prompt_params("sess_abc123", &["hello"], Some(&meta));
+        assert_eq!(params["_meta"]["buzz"]["v"], 1);
+        assert_eq!(params["_meta"]["buzz"]["root_event_id"], triggers[0]);
+        assert_eq!(params["_meta"]["buzz"]["batch_key"], meta.batch_key);
+        // The prompt itself is untouched — the metadata rides beside it, never
+        // inside the text the model reads.
+        assert_eq!(params["prompt"].as_array().unwrap().len(), 1);
+        assert_eq!(params["prompt"][0]["text"], "hello");
+    }
+
+    #[test]
+    fn initialize_params_assert_identity_only_when_the_harness_has_one() {
+        let bare = build_initialize_params(None);
+        assert_eq!(bare["protocolVersion"], 2);
+        assert!(
+            bare.get("_meta").is_none(),
+            "no key to assert means no claim — an adapter pinning a pubkey must \
+             reject this, not treat an absent claim as a match"
+        );
+
+        let identity = crate::turn_meta::IdentityMeta {
+            agent_pubkey: "6c13a511b07fd78c940a7fba94003de9cc3e3394bebf2ede74f912ac8861acbb"
+                .to_string(),
+            display_name: Some("CL2".to_string()),
+            instance_id: None,
+        };
+        let claimed = build_initialize_params(Some(&identity));
+        assert_eq!(claimed["_meta"]["buzz"]["v"], 1);
+        assert_eq!(
+            claimed["_meta"]["buzz"]["agent_pubkey"],
+            identity.agent_pubkey
+        );
+        assert_eq!(claimed["_meta"]["buzz"]["display_name"], "CL2");
+        // The pre-existing capability `_meta` must survive the merge.
+        assert_eq!(
+            claimed["clientCapabilities"]["_meta"]["goose"]["customNotifications"],
+            true
+        );
     }
 
     #[test]

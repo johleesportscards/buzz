@@ -1599,15 +1599,7 @@ fn deleted_harness_summary_display_and_spawn_sentence_agree() {
     let dir = tempfile::tempdir().unwrap();
 
     // Save a custom harness and pin a record to it.
-    let def = crate::managed_agents::custom_harnesses::HarnessDefinition {
-        id: "doomed".to_string(),
-        label: "Doomed".to_string(),
-        command: "doomed-bin".to_string(),
-        args: vec![],
-        env: Default::default(),
-        install_instructions_url: String::new(),
-        install_hint: String::new(),
-    };
+    let def = harness_def("doomed", "Doomed", "doomed-bin");
     save_and_warm(dir.path(), &def, None).unwrap();
     let record = record_with(Some("doomed"), None, None);
     let global = GlobalAgentConfig::default();
@@ -1751,6 +1743,7 @@ fn harness_def(
         env: Default::default(),
         install_instructions_url: String::new(),
         install_hint: String::new(),
+        credential_scope: Default::default(),
     }
 }
 /// A `save_and_warm` landing mid-discovery (after the scan, before the

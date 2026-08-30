@@ -304,6 +304,7 @@ mod tests {
                 ("GOOSE_MODE".into(), "custom".into()),
                 ("SECRET_FROM_PERSONA".into(), "secret".into()),
             ]),
+            credential_scope: Default::default(),
         };
         let teams: Vec<TeamRecord> = serde_json::from_value(serde_json::json!([{
             "id": "team-1", "name": "Team", "instructions": "Coordinate", "persona_ids": [], "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
@@ -354,6 +355,7 @@ mod tests {
             command: "claude".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
         let teams: Vec<TeamRecord> = vec![];
         let launch = build_launch_block(
@@ -391,6 +393,7 @@ mod tests {
                 ("ANTHROPIC_MODEL".to_string(), "user-opus".to_string()),
                 ("KEEP_ME".to_string(), "yes".to_string()),
             ]),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(
             &record,
@@ -431,6 +434,7 @@ mod tests {
                 ("BUZZ_ACP_MODEL".to_string(), "user-sonnet".to_string()),
                 ("ANTHROPIC_MODEL".to_string(), "user-opus".to_string()),
             ]),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
 
@@ -456,6 +460,7 @@ mod tests {
             command: "goose".into(),
             args: vec![],
             env: BTreeMap::from([("BUZZ_ACP_MODEL".to_string(), "user-model".to_string())]),
+            credential_scope: Default::default(),
         };
         let launch =
             build_launch_block(&record, &descriptor, &[], None, Some("model"), "owner-hex");
@@ -475,6 +480,7 @@ mod tests {
             command: "claude".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
         assert_eq!(
@@ -491,6 +497,7 @@ mod tests {
             command: "claude".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
         assert!(
@@ -513,6 +520,7 @@ mod tests {
             args: vec![],
             // User-supplied conflicting value in descriptor.env.
             env: BTreeMap::from([("BUZZ_ACP_EFFORT_LEVEL".to_string(), "low".to_string())]),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
 
@@ -539,6 +547,7 @@ mod tests {
             command: "claude".into(),
             args: vec![],
             env: BTreeMap::from([("BUZZ_ACP_EFFORT_LEVEL".to_string(), "low".to_string())]),
+            credential_scope: Default::default(),
         };
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
 
@@ -566,6 +575,7 @@ mod tests {
             command: "openclaw".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
 
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
@@ -588,6 +598,7 @@ mod tests {
             command: "goose".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
 
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
@@ -617,6 +628,7 @@ mod tests {
             command: "openclaw".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
         let cap = crate::managed_agents::parallelism::OPENCLAW_MAX_PARALLELISM;
 
@@ -663,6 +675,7 @@ mod tests {
             command: "goose".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
 
         let launch = build_launch_block(&record, &descriptor, &[], None, None, "owner-hex");
@@ -708,6 +721,7 @@ mod tests {
             command: "openclaw".into(),
             args: vec![],
             env: BTreeMap::new(),
+            credential_scope: Default::default(),
         };
         let cap = crate::managed_agents::parallelism::OPENCLAW_MAX_PARALLELISM;
 

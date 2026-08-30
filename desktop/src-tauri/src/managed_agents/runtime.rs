@@ -15,6 +15,14 @@ use crate::{
 };
 
 use super::claude_config::{apply_claude_model_env, apply_effort_env};
+
+mod workspace_pair;
+pub(crate) use workspace_pair::workspace_pair_key;
+// The pure core has test callers only; re-exporting it unconditionally is an
+// unused import in a non-test build, which `-D warnings` refuses.
+#[cfg(test)]
+pub(crate) use workspace_pair::resolve_workspace_pair_key;
+
 mod path;
 pub(in crate::managed_agents) use path::build_augmented_path;
 pub(crate) use path::{compose_path_entries, should_skip_claude_executable, should_use_inherited};
@@ -98,37 +106,6 @@ fn persona_drift_state(
         .as_deref()
         .is_some_and(|pinned| pinned != current);
     (out_of_date, false)
-}
-
-/// Resolve the runtime-pair key this record maps to for the active
-/// workspace: always the active workspace relay (the legacy per-record relay
-/// pin is ignored — see `effective_agent_relay_url`). Returns `None` for
-/// records that cannot form a valid pair key yet (e.g. key-less agents that
-/// mint keys on first start).
-pub(crate) fn workspace_pair_key(
-    app: &AppHandle,
-    record: &ManagedAgentRecord,
-) -> Option<ManagedAgentRuntimeKey> {
-    use tauri::Manager;
-    let state = app.state::<crate::app_state::AppState>();
-    resolve_workspace_pair_key(
-        &record.pubkey,
-        &record.relay_url,
-        &crate::relay::relay_ws_url_with_override(&state),
-    )
-}
-
-/// Pure core of [`workspace_pair_key`]: workspace-relay resolution (legacy
-/// record pins ignored) plus canonical key construction, kept `AppHandle`-free
-/// so summary/stop scoping semantics are unit-testable.
-pub(crate) fn resolve_workspace_pair_key(
-    pubkey: &str,
-    record_relay_url: &str,
-    workspace_relay_url: &str,
-) -> Option<ManagedAgentRuntimeKey> {
-    let effective_relay =
-        crate::relay::effective_agent_relay_url(record_relay_url, workspace_relay_url);
-    ManagedAgentRuntimeKey::new(pubkey.to_string(), &effective_relay).ok()
 }
 
 pub fn build_managed_agent_summary(
@@ -291,6 +268,7 @@ pub fn build_managed_agent_summary(
             command: cmd,
             args,
             env: Default::default(),
+            credential_scope: Default::default(),
         }
     });
     let effective_mcp_command = known_acp_runtime(&descriptor.command)
@@ -841,6 +819,15 @@ pub fn spawn_agent_child(
         }
     }
 
+    // Credential boundary. Written AFTER the `descriptor.env` loop above so a
+    // user env entry can never decide it; `BUZZ_ACP_CHILD_CREDENTIALS` is also
+    // a reserved key, so this is the second of two independent guards. Both
+    // tokens are written explicitly — see `CredentialScope::wire_value`.
+    command.env(
+        crate::managed_agents::custom_harnesses::CHILD_CREDENTIALS_ENV,
+        descriptor.credential_scope.wire_value(),
+    );
+
     // Stamp desktop ownership and an unpredictable harness-generation identity.
     let start_nonce = uuid::Uuid::new_v4().simple().to_string();
     command
@@ -974,6 +961,7 @@ pub fn start_managed_agent_process(
         pid: process.child.id(),
         desktop_instance_id: current_instance_id(app),
         started_at: now.clone(),
+        start_nonce: Some(process.start_nonce.clone()),
     };
     if let Err(error) = super::write_agent_runtime_receipt(app, &receipt) {
         let _ = terminate_process(process.child.id());

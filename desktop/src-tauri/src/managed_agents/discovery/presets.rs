@@ -194,6 +194,11 @@ pub(crate) fn preset_harness_definitions(
                 env: Default::default(),
                 install_instructions_url: preset.install_instructions_url.to_string(),
                 install_hint: preset.install_hint.to_string(),
+                // Presets are compiled in and declare no scope: absent means
+                // inherit, which is exactly today's behaviour for all of them.
+                // The restricted scope is opt-in per harness and is declared in
+                // a definition's own JSON, never defaulted here.
+                credential_scope: Default::default(),
             },
         )
         .collect()

@@ -73,6 +73,12 @@ pub(crate) const RESERVED_ENV_KEYS: &[&str] = &[
     // for same-session sweep decisions.
     "BUZZ_MANAGED_AGENT",
     "BUZZ_MANAGED_AGENT_START_NONCE",
+    // Credential boundary: the Desktop derives this from the harness
+    // definition's `credentialScope` and writes it at spawn. A user-supplied
+    // value could either strip a working agent's identity (setting "none" on a
+    // harness whose child shells the `buzz` CLI, which then goes mute) or —
+    // once more scopes exist — weaken one that was declared restrictive.
+    "BUZZ_ACP_CHILD_CREDENTIALS",
 ];
 
 pub(crate) fn is_reserved_env_key(key: &str) -> bool {

@@ -29,6 +29,7 @@ fn base() -> SpawnConfigSnapshot {
         max_turn_duration_seconds: Some(7200),
         parallelism: 1,
         effort_level: Some("high".into()),
+        credential_scope: "inherit".into(),
     }
 }
 
@@ -72,6 +73,10 @@ fn mutations() -> Vec<Mutation> {
         }),
         ("parallelism", |s| s.parallelism = 8),
         ("effort_level", |s| s.effort_level = None),
+        // Tightening a harness to `credentialScope: "none"` must badge: the
+        // scope only takes effect at spawn, so a running child otherwise keeps
+        // the identity the operator just withdrew, with no prompt to restart.
+        ("credential_scope", |s| s.credential_scope = "none".into()),
     ]
 }
 

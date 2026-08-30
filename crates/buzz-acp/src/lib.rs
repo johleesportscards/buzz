@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod acp;
+mod child_env;
 mod config;
 mod engram_fetch;
 mod filter;
@@ -12,6 +13,7 @@ mod prompt_project;
 mod queue;
 mod relay;
 mod setup_mode;
+mod turn_meta;
 mod usage;
 
 pub use usage::TurnUsage;
@@ -4648,6 +4650,8 @@ struct PoolStartup {
     model: Option<String>,
     effort_level: Option<String>,
     observer: Option<observer::ObserverHandle>,
+    /// Identity asserted to every child on `initialize` (R3).
+    identity: turn_meta::IdentityMeta,
 }
 
 impl PoolStartup {
@@ -4661,7 +4665,29 @@ impl PoolStartup {
             model: config.model.clone(),
             effort_level: config.effort_level.clone(),
             observer,
+            identity: identity_meta_from_config(config),
         }
+    }
+}
+
+/// The identity this harness asserts to its children (R3).
+///
+/// The pubkey comes from the signing key the harness actually holds — not from
+/// configuration text and not from the environment — so the claim cannot drift
+/// from the key that signs the replies. The display name and instance id are
+/// presentation/ownership markers and are read from the managed-agent
+/// environment; they are omitted when unset rather than sent empty.
+fn identity_meta_from_config(config: &Config) -> turn_meta::IdentityMeta {
+    fn non_empty_env(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    turn_meta::IdentityMeta {
+        agent_pubkey: config.keys.public_key().to_hex(),
+        display_name: non_empty_env("BUZZ_ACP_DISPLAY_NAME"),
+        instance_id: non_empty_env("BUZZ_MANAGED_AGENT"),
     }
 }
 
@@ -4683,6 +4709,9 @@ async fn initialize_agent_pool(
         match spawn_result {
             Ok(mut acp) => {
                 acp.set_observer(startup.observer.clone(), i);
+                // R3: assert identity before `initialize`, never after — the
+                // child pins the pubkey from that one request.
+                acp.set_identity_meta(Some(startup.identity.clone()));
                 let initialize = tokio::time::timeout(Duration::from_secs(60), acp.initialize());
                 let initialize_result = match shutdown.as_mut() {
                     Some(shutdown) => tokio::select! {
@@ -5067,6 +5096,25 @@ async fn run_models(args: ModelsArgs) -> Result<()> {
 }
 
 fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
+    // Defence in depth. On today's code this branch is unreachable for the
+    // harnesses that set `credential_scope=none`, because a custom harness
+    // always resolves `mcp_command` to "" (Desktop `runtime.rs`:
+    // `known_acp_runtime(..).and_then(|r| r.mcp_command).unwrap_or("")`, and
+    // the custom-harness catalog entry hardcodes `mcp_command: None`). It is
+    // here so that adding a future `KNOWN_ACP_RUNTIMES` entry cannot silently
+    // re-open a path that serialises the bech32 secret key into `session/new`.
+    match crate::child_env::CredentialScope::from_process_env() {
+        // Historical behaviour: fall through to the normal server list below.
+        Ok(crate::child_env::CredentialScope::Inherit) => {}
+        Ok(crate::child_env::CredentialScope::None) => return vec![],
+        // Unrecognised scope. The spawn path refuses this independently and no
+        // child is created, so reaching here means that refusal was bypassed —
+        // fail closed the same way rather than hand out a key-bearing server
+        // list on a value we could not parse. This function has no error
+        // channel; the loud failure is the spawn refusal, and it is the one a
+        // human sees.
+        Err(_) => return vec![],
+    }
     if config.mcp_command.is_empty() {
         return vec![];
     }
@@ -6835,6 +6883,145 @@ mod build_mcp_servers_tests {
             no_base_prompt: false,
             base_prompt_content: None,
         }
+    }
+
+    /// Scope tests set a process-global env var; they take `ENV_LOCK` and clear
+    /// the var again on the way out so an unrelated test never inherits it.
+    fn servers_under_scope(declared: Option<&str>, config: &Config) -> Vec<McpServer> {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match declared {
+            Some(value) => std::env::set_var(crate::child_env::CHILD_CREDENTIALS_ENV, value),
+            None => std::env::remove_var(crate::child_env::CHILD_CREDENTIALS_ENV),
+        }
+        let servers = build_mcp_servers(config);
+        std::env::remove_var(crate::child_env::CHILD_CREDENTIALS_ENV);
+        servers
+    }
+
+    #[test]
+    fn scope_none_suppresses_the_mcp_server_regardless_of_mcp_command() {
+        // R2 (Codex review of `4fc60e2c`, finding 3). `test_config` sets a
+        // non-empty `mcp_command`, so an empty result here can only come from
+        // the scope check - not from there being nothing to build.
+        let config = test_config();
+        assert!(!config.mcp_command.is_empty(), "premise of this test");
+        assert!(servers_under_scope(Some("none"), &config).is_empty());
+        // The scope vocabulary is case-insensitive on both sides.
+        assert!(servers_under_scope(Some("NONE"), &config).is_empty());
+        assert!(servers_under_scope(Some("  none  "), &config).is_empty());
+    }
+
+    #[test]
+    fn scope_inherit_and_absent_both_keep_the_credential_bearing_server() {
+        // The positive control for the test above: without it, an empty list
+        // proves the builder is broken rather than that the scope works.
+        let config = test_config();
+        for declared in [Some("inherit"), Some("INHERIT"), None] {
+            let servers = servers_under_scope(declared, &config);
+            assert_eq!(servers.len(), 1, "declared scope {declared:?}");
+            let names: Vec<&str> = servers[0].env.iter().map(|e| e.name.as_str()).collect();
+            assert!(
+                names.contains(&"BUZZ_PRIVATE_KEY"),
+                "declared scope {declared:?} must keep the historical server; got {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_scope_suppresses_the_mcp_server_rather_than_falling_through() {
+        // State 4 of the four-state rule. The spawn path refuses these
+        // independently and no child is created; if that refusal is ever
+        // bypassed, this function must still not hand out the key-bearing list.
+        let config = test_config();
+        for declared in ["nonee", "", "   ", "off", "false", "0", "null"] {
+            assert!(
+                servers_under_scope(Some(declared), &config).is_empty(),
+                "declared scope {declared:?} must fail closed, never inherit"
+            );
+        }
+    }
+
+    /// R2's stated wire oracle. The three tests above prove what
+    /// `build_mcp_servers` returns; this proves the consequence on the wire the
+    /// child actually receives - that a scope-`none` `session/new` carries an
+    /// empty `mcpServers` array and none of the credential material anywhere in
+    /// its bytes. The `inherit` capture is the positive control: without it an
+    /// empty capture would prove a broken fixture just as well as a working
+    /// suppression.
+    ///
+    /// Unix-only: the fake agent is a `bash` script, so this test cannot run
+    /// on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_new_wire_carries_no_credential_bearing_mcp_server_under_scope_none() {
+        async fn capture_session_new(servers: Vec<McpServer>) -> serde_json::Value {
+            // Echo the request back inside the result so the assertion reads
+            // the exact bytes that crossed the pipe.
+            let script = r#"
+                read -t 5 _init
+                echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+                read -t 5 REQ
+                echo '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"ses_r2","_receivedRequest":'"$REQ"'}}'
+                sleep 1
+            "#;
+            let mut client =
+                AcpClient::spawn("bash", &["-c".to_string(), script.to_string()], &[], false)
+                    .await
+                    .expect("spawn echo ACP");
+            client.initialize().await.expect("initialize");
+            let response = client
+                .session_new_full("/tmp", servers, None, None)
+                .await
+                .expect("session/new");
+            client.shutdown().await;
+            response.raw["_receivedRequest"].clone()
+        }
+
+        let config = test_config();
+        let secret = config
+            .keys
+            .secret_key()
+            .to_bech32()
+            .expect("bech32 secret key");
+        let none_servers = servers_under_scope(Some("none"), &config);
+        let inherit_servers = servers_under_scope(Some("inherit"), &config);
+
+        let none_wire = capture_session_new(none_servers).await;
+        assert_eq!(none_wire["method"], "session/new");
+        assert_eq!(
+            none_wire["params"]["mcpServers"]
+                .as_array()
+                .map(Vec::len)
+                .expect("mcpServers array"),
+            0
+        );
+        let none_bytes = serde_json::to_string(&none_wire).expect("serialise capture");
+        for forbidden in ["BUZZ_PRIVATE_KEY", "BUZZ_RELAY_URL", "BUZZ_AUTH_TAG"] {
+            assert!(
+                !none_bytes.contains(forbidden),
+                "scope=none session/new must not name {forbidden}: {none_bytes}"
+            );
+        }
+        assert!(
+            !none_bytes.contains(secret.as_str()),
+            "the bech32 secret key must not appear anywhere in a scope=none session/new"
+        );
+
+        let inherit_wire = capture_session_new(inherit_servers).await;
+        let inherit_bytes = serde_json::to_string(&inherit_wire).expect("serialise capture");
+        assert_eq!(
+            inherit_wire["params"]["mcpServers"]
+                .as_array()
+                .map(Vec::len)
+                .expect("mcpServers array"),
+            1
+        );
+        assert!(
+            inherit_bytes.contains("BUZZ_PRIVATE_KEY") && inherit_bytes.contains(secret.as_str()),
+            "positive control: the inheriting scope really does send the \
+             credential-bearing server, so the empty capture above is a \
+             suppression and not a broken fixture"
+        );
     }
 
     #[test]
