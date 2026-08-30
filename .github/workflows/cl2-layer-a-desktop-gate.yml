@@ -1,0 +1,158 @@
+# Fork-only evidence harness. NOT for upstream block/buzz.
+#
+# Purpose: the Layer A commit cannot be compiled on the author's machine (no
+# pkg-config/glib/gtk/webkit in WSL, no Windows Rust toolchain), so the Desktop
+# Tauri code and tests it touches are unexecuted locally. This workflow runs the
+# Desktop Core dependency install, build, test, check and clippy steps against
+# the product commit, checked out by explicit SHA and attested before anything
+# touches the tree.
+#
+# Changed for the corrected commit: the repository's normal differential
+# file-size gate now RUNS here, first, and is not skipped. The earlier revision
+# of this harness skipped it because the reviewed commit failed it; that
+# violation is fixed, so the harness no longer needs the exemption and no longer
+# claims a result the normal gate would refuse.
+#
+# Deviation from ci.yml `desktop-core`, stated on purpose: the Tauri *tests* run
+# before clippy/check so that the gate result survives a timeout, and the desktop
+# JS lint/unit-test steps are omitted because they are not the Rust gate.
+
+name: CL2 Layer A Desktop Gate
+
+on:
+  push:
+    branches: [cl2/layer-a-desktop-gate]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  EXPECTED_HEAD: 436e2a9b3cfff2508dd06846dedea0d41d764731
+  EXPECTED_TREE: be3f9596186284a45131d61143dc1d2438a8c876
+
+jobs:
+  desktop-gate:
+    name: Desktop Tauri gate at 436e2a9b
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the corrected product commit by SHA
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 436e2a9b3cfff2508dd06846dedea0d41d764731
+          fetch-depth: 2
+
+      - name: Attest checked-out HEAD, tree, and clean worktree
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse HEAD^{tree})"
+          echo "checked-out HEAD = ${HEAD_SHA}"
+          echo "checked-out tree = ${TREE_SHA}"
+          echo "expected  HEAD   = ${EXPECTED_HEAD}"
+          echo "expected  tree   = ${EXPECTED_TREE}"
+          git log -1 --format='subject = %s%nauthor  = %an <%ae>%ncommitted = %cI'
+          echo "--- worktree status (must be empty) ---"
+          git status --porcelain
+          echo "--- end status ---"
+          if [ "${HEAD_SHA}" != "${EXPECTED_HEAD}" ]; then
+            echo "::error::HEAD mismatch"; exit 1
+          fi
+          if [ "${TREE_SHA}" != "${EXPECTED_TREE}" ]; then
+            echo "::error::tree mismatch"; exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::worktree is not clean at checkout"; exit 1
+          fi
+          echo "attested: harness is running the reviewed commit and tree, clean."
+
+      - name: Differential file-size gate (the normal repository check)
+        env:
+          CHECK_FILE_SIZES_BASE: 00e61eafa917d296104006576b7a2ddbfd58bb5a
+        run: |
+          set -euo pipefail
+          echo "base = ${CHECK_FILE_SIZES_BASE}"
+          node desktop/scripts/check-file-sizes.mjs
+          echo "file-size gate: exit 0"
+
+      - name: Show the credential-scope source under test
+        run: |
+          set -euo pipefail
+          for F in \
+            desktop/src-tauri/src/managed_agents/custom_harnesses.rs \
+            desktop/src-tauri/src/managed_agents/custom_harnesses/credential_scope.rs \
+            desktop/src-tauri/src/managed_agents/custom_harnesses/tests.rs; do
+            echo "sha256(${F}) = $(sha256sum "$F" | cut -d' ' -f1)  $(wc -l < "$F") lines"
+          done
+          echo "--- declared tri-state and its test names ---"
+          F=desktop/src-tauri/src/managed_agents/custom_harnesses/credential_scope.rs
+          grep -n 'enum DeclaredCredentialScope' -A 8 "$F" || true
+          grep -n '    fn .*credential_scope\|    fn .*null' "$F" || true
+
+      - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install Tauri dependencies (Linux)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 \
+            -o DPkg::Lock::Timeout=120 \
+            build-essential \
+            curl \
+            file \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget
+
+      - name: Install desktop dependencies
+        run: just desktop-install-ci
+
+      - name: Desktop build (frontend dist for tauri-build)
+        run: just desktop-build
+
+      - name: Desktop Tauri tests
+        run: just desktop-tauri-test
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+      - name: Named credential-scope cases, verbatim
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri
+          cargo test --package buzz-desktop custom_harnesses:: -- --nocapture --test-threads=1
+          cargo test --package buzz-desktop receipt_tests:: -- --nocapture --test-threads=1
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+      - name: Desktop Tauri check
+        run: just desktop-tauri-check
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+      - name: Desktop Tauri clippy
+        run: just desktop-tauri-clippy
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+      - name: Desktop Tauri compiled-flag verification
+        run: just desktop-tauri-test-compiled-flags
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
