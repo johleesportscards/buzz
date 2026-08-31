@@ -1,0 +1,136 @@
+# Fork-only evidence harness. NOT for upstream block/buzz.
+#
+# Purpose: gate C-1's Windows leg for Layer A. The `#[cfg(windows)]` env
+# behaviour in crates/buzz-acp (R1 oracle (h): a differently-cased allowlisted
+# name such as `Path` must still reach the child) is dead code on every Linux
+# runner and on the author's machine (WSL only, no Windows Rust toolchain), so
+# CL2's green Linux/Desktop gate cannot close it. This workflow builds and
+# tests the buzz-acp crate on a Windows host against the reviewed product
+# commit, checked out by explicit SHA and attested before anything touches the
+# tree — the same discipline as the fork's CL2 Layer A Desktop Gate.
+#
+# Deviation from the repository toolchain, stated on purpose: hermit pins a
+# Linux Rust; on the Windows runner rustup installs the same 1.95.0 version the
+# repo's rust-toolchain.toml pins, and the attestation step prints the exact
+# rustc in use. Desktop/Tauri is NOT built here — that is the Desktop gate's
+# job; this gate is the workspace crate only.
+#
+# What this closes: compilation and unit execution of the Windows branches
+# (case-insensitive allowlist matching, creation-flag path), and the
+# construction-time credential exclusion on a host with case-insensitive env
+# semantics. What it does NOT close: the OS-level end-to-end child spawn / env
+# dump under scope `none`, which the plan closes at the live P3 gates.
+
+name: CL1 Layer A Windows Gate
+
+on:
+  push:
+    branches: [cl1/layer-a-windows-gate]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  EXPECTED_HEAD: 436e2a9b3cfff2508dd06846dedea0d41d764731
+  EXPECTED_TREE: be3f9596186284a45131d61143dc1d2438a8c876
+
+jobs:
+  windows-gate:
+    name: buzz-acp Windows gate at 436e2a9b
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Allow long paths (Windows checkout of a large tree)
+        run: git config --system core.longpaths true
+
+      - name: Check out the reviewed product commit by SHA
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 436e2a9b3cfff2508dd06846dedea0d41d764731
+          fetch-depth: 2
+
+      - name: Attest checked-out HEAD, tree, clean worktree, and toolchain
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          echo "checked-out HEAD = ${HEAD_SHA}"
+          echo "checked-out tree = ${TREE_SHA}"
+          echo "expected  HEAD   = ${EXPECTED_HEAD}"
+          echo "expected  tree   = ${EXPECTED_TREE}"
+          git log -1 --format='subject = %s%nauthor  = %an <%ae>%ncommitted = %cI'
+          echo "--- worktree status (must be empty) ---"
+          git status --porcelain
+          echo "--- end status ---"
+          if [ "${HEAD_SHA}" != "${EXPECTED_HEAD}" ]; then
+            echo "::error::HEAD mismatch"; exit 1
+          fi
+          if [ "${TREE_SHA}" != "${EXPECTED_TREE}" ]; then
+            echo "::error::tree mismatch"; exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::worktree is not clean at checkout"; exit 1
+          fi
+          echo "attested: harness is running the reviewed commit and tree, clean."
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          set -euo pipefail
+          grep -n 'channel' rust-toolchain.toml
+          # Any cargo call through the rustup shim auto-installs the pinned
+          # channel; do it explicitly so the version is attested before tests.
+          rustup show
+          rustc --version
+          cargo --version
+          host="$(rustc --version --verbose | sed -n 's/^host: //p')"
+          echo "host triple = ${host}"
+          case "${host}" in
+            *windows*) echo "attested: building for a Windows host." ;;
+            *) echo "::error::not a Windows host triple"; exit 1 ;;
+          esac
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+
+      - name: Show the credential-boundary source under test
+        run: |
+          set -euo pipefail
+          for F in \
+            crates/buzz-acp/src/child_env.rs \
+            crates/buzz-acp/src/turn_meta.rs \
+            crates/buzz-acp/src/acp.rs; do
+            echo "sha256(${F}) = $(sha256sum "$F" | cut -d' ' -f1)  $(wc -l < "$F") lines"
+          done
+
+      - name: Compiled-flag verification (Windows branch is live, Unix branch is dead)
+        run: |
+          set -euo pipefail
+          cargo test -p buzz-acp -- --list > all-tests.txt
+          wc -l all-tests.txt
+          grep 'windows_allowlist_matching_is_case_insensitive' all-tests.txt
+          if grep 'unix_allowlist_matching_is_case_sensitive' all-tests.txt; then
+            echo "::error::unix-gated test compiled on Windows"; exit 1
+          fi
+          echo "compiled-flag verification: windows test present, unix test absent."
+
+      - name: Full buzz-acp test suite on Windows
+        run: cargo test -p buzz-acp
+
+      - name: Named oracle (h) and credential-boundary cases, verbatim
+        run: |
+          set -euo pipefail
+          cargo test -p buzz-acp child_env:: -- --nocapture --test-threads=1 \
+            | tee child_env_windows.log
+          cargo test -p buzz-acp turn_meta:: -- --nocapture --test-threads=1
+          for CASE in \
+            windows_allowlist_matching_is_case_insensitive \
+            a_credential_in_the_parent_never_survives_construction \
+            assertion_rejects_a_credential_that_slipped_through \
+            unlisted_names_are_dropped_from_every_source; do
+            grep "${CASE} ... ok" child_env_windows.log \
+              || { echo "::error::case ${CASE} did not pass on Windows"; exit 1; }
+          done
+          echo "oracle (h) and credential-boundary cases: verbatim pass on Windows."
