@@ -53,7 +53,7 @@ env:
 
 jobs:
   windows-gate:
-    name: buzz-acp Windows gate at 436e2a9b
+    name: buzz-acp Windows gate at 8df8c1f0
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -68,7 +68,7 @@ jobs:
       - name: Check out the reviewed product commit by SHA
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: 436e2a9b3cfff2508dd06846dedea0d41d764731
+          ref: 8df8c1f02e5940ec0988fbd1f4f7e6d1abbe1bb5
           fetch-depth: 2
 
       - name: Attest checked-out HEAD, tree, clean worktree, and toolchain
