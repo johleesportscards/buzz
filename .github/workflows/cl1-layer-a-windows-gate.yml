@@ -130,7 +130,9 @@ jobs:
       - name: Full buzz-acp test suite on Windows (candidate; failures collected, gated by the differential)
         run: |
           set -uo pipefail
-          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee candidate-suite.log
+          # Actions injects -e; the suite's exit code must not abort the step —
+          # the differential gate below is the pass/fail authority.
+          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee candidate-suite.log || true
           grep -E '^test .* \.\.\. (ok|FAILED|ignored)$' candidate-suite.log \
             | awk '$NF=="FAILED" {print $2}' | sort -u > candidate-failures.txt
           echo "--- candidate failing tests ($(wc -l < candidate-failures.txt)) ---"
@@ -185,7 +187,8 @@ jobs:
         working-directory: base-tree
         run: |
           set -uo pipefail
-          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee base-suite.log
+          # Same -e note as the candidate step: the differential is the gate.
+          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee base-suite.log || true
           grep -E '^test .* \.\.\. (ok|FAILED|ignored)$' base-suite.log \
             | awk '$NF=="FAILED" {print $2}' | sort -u > base-failures.txt
           echo "--- base failing tests ($(wc -l < base-failures.txt)) ---"
