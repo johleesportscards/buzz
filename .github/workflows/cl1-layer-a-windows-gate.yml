@@ -20,6 +20,15 @@
 # construction-time credential exclusion on a host with case-insensitive env
 # semantics. What it does NOT close: the OS-level end-to-end child spawn / env
 # dump under scope `none`, which the plan closes at the live P3 gates.
+#
+# Run 1 (33355991948) finding: 50 of 880 tests fail on windows-latest — all in
+# acp::tests:: child-spawning protocol/timing tests; every child_env:: and
+# turn_meta:: case passed, including oracle (h). This revision therefore runs
+# the identical suite at the BASE commit (the candidate's parent) in the same
+# job and gates on a differential: the candidate must introduce NO failure the
+# base does not already have, and the Layer A modules must be fully green. A
+# blanket "suite green on Windows" was never true of this crate at base and is
+# not what C-1 claims.
 
 name: CL1 Layer A Windows Gate
 
@@ -32,6 +41,8 @@ env:
   CARGO_TERM_COLOR: always
   EXPECTED_HEAD: 436e2a9b3cfff2508dd06846dedea0d41d764731
   EXPECTED_TREE: be3f9596186284a45131d61143dc1d2438a8c876
+  BASE_HEAD: 00e61eafa917d296104006576b7a2ddbfd58bb5a
+  BASE_TREE: d91801831596ef5d97f76f2df3adaeed8f0ee51d
 
 jobs:
   windows-gate:
@@ -116,8 +127,23 @@ jobs:
           fi
           echo "compiled-flag verification: windows test present, unix test absent."
 
-      - name: Full buzz-acp test suite on Windows
-        run: cargo test -p buzz-acp
+      - name: Full buzz-acp test suite on Windows (candidate; failures collected, gated by the differential)
+        run: |
+          set -uo pipefail
+          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee candidate-suite.log
+          grep -E '^test .* \.\.\. (ok|FAILED|ignored)$' candidate-suite.log \
+            | awk '$NF=="FAILED" {print $2}' | sort -u > candidate-failures.txt
+          echo "--- candidate failing tests ($(wc -l < candidate-failures.txt)) ---"
+          cat candidate-failures.txt
+          grep -E '^test result:' candidate-suite.log
+
+      - name: Layer A modules must be fully green on the candidate
+        run: |
+          set -euo pipefail
+          if grep -E '^(child_env|turn_meta)::' candidate-failures.txt; then
+            echo "::error::a Layer A module test failed on Windows"; exit 1
+          fi
+          echo "child_env:: and turn_meta:: — no failures on Windows."
 
       - name: Named oracle (h) and credential-boundary cases, verbatim
         run: |
@@ -134,3 +160,49 @@ jobs:
               || { echo "::error::case ${CASE} did not pass on Windows"; exit 1; }
           done
           echo "oracle (h) and credential-boundary cases: verbatim pass on Windows."
+
+      - name: Check out the base commit for the differential
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 00e61eafa917d296104006576b7a2ddbfd58bb5a
+          fetch-depth: 2
+          path: base-tree
+
+      - name: Attest the base checkout
+        working-directory: base-tree
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TREE_SHA="$(git rev-parse 'HEAD^{tree}')"
+          echo "base HEAD = ${HEAD_SHA} (expected ${BASE_HEAD})"
+          echo "base tree = ${TREE_SHA} (expected ${BASE_TREE})"
+          [ "${HEAD_SHA}" = "${BASE_HEAD}" ] || { echo "::error::base HEAD mismatch"; exit 1; }
+          [ "${TREE_SHA}" = "${BASE_TREE}" ] || { echo "::error::base tree mismatch"; exit 1; }
+          [ -z "$(git status --porcelain)" ] || { echo "::error::base worktree dirty"; exit 1; }
+          echo "attested: base differential runs the candidate's parent, clean."
+
+      - name: Full buzz-acp test suite on Windows (base)
+        working-directory: base-tree
+        run: |
+          set -uo pipefail
+          cargo test -p buzz-acp --no-fail-fast 2>&1 | tee base-suite.log
+          grep -E '^test .* \.\.\. (ok|FAILED|ignored)$' base-suite.log \
+            | awk '$NF=="FAILED" {print $2}' | sort -u > base-failures.txt
+          echo "--- base failing tests ($(wc -l < base-failures.txt)) ---"
+          cat base-failures.txt
+          grep -E '^test result:' base-suite.log
+
+      - name: "Differential gate: the candidate introduces no new Windows failure"
+        run: |
+          set -euo pipefail
+          echo "candidate failures: $(wc -l < candidate-failures.txt)"
+          echo "base failures:      $(wc -l < base-tree/base-failures.txt)"
+          NEW="$(comm -23 candidate-failures.txt base-tree/base-failures.txt)"
+          if [ -n "${NEW}" ]; then
+            echo "::error::tests failing on the candidate but not at base:"
+            echo "${NEW}"
+            exit 1
+          fi
+          echo "--- failing at base but fixed on the candidate (informational) ---"
+          comm -13 candidate-failures.txt base-tree/base-failures.txt || true
+          echo "differential gate: no new Windows failures introduced by the candidate."
