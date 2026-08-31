@@ -29,6 +29,13 @@
 # base does not already have, and the Layer A modules must be fully green. A
 # blanket "suite green on Windows" was never true of this crate at base and is
 # not what C-1 claims.
+#
+# Run 3 (33356968117) finding: the only 2 candidate-only failures were tests
+# Layer A itself added, both driving bash fake agents (unexercised on Windows,
+# not disproven). The accepted revision gates them #[cfg(unix)] — matching the
+# crate's precedent at acp.rs:4711 — so this harness now also verifies the
+# gate did what it claims: both names must be ABSENT from the compiled Windows
+# test list, exactly mirroring the presence check for the windows-flag test.
 
 name: CL1 Layer A Windows Gate
 
@@ -125,7 +132,17 @@ jobs:
           if grep 'unix_allowlist_matching_is_case_sensitive' all-tests.txt; then
             echo "::error::unix-gated test compiled on Windows"; exit 1
           fi
-          echo "compiled-flag verification: windows test present, unix test absent."
+          # The cfg(unix) amendment must remove both bash-harness tests from
+          # the Windows build; their presence means the gate attribute is
+          # missing or ineffective on the commit under test.
+          for GATED in \
+            session_new_wire_carries_no_credential_bearing_mcp_server_under_scope_none \
+            nested_reply_on_a_second_turn_keeps_the_root_in_the_hydrated_snapshot; do
+            if grep "${GATED}" all-tests.txt; then
+              echo "::error::cfg(unix)-gated test ${GATED} compiled on Windows"; exit 1
+            fi
+          done
+          echo "compiled-flag verification: windows test present, unix-gated tests absent."
 
       - name: Full buzz-acp test suite on Windows (candidate; failures collected, gated by the differential)
         run: |
